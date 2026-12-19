@@ -264,6 +264,14 @@ if (opt('--pcap')) {
   }
   await stop('end of capture');
 } else {
+  // Windows: QuickEdit off for this console (its input mode is shared with a child that inherits it), so a click in the
+  // window does not pause us. Best effort: without it a click only delays the live stream (the capture is a file).
+  if (process.platform === 'win32' && process.stdin.isTTY) {
+    const ps = 'Add-Type -Name K -Namespace W -MemberDefinition \'[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int h); ' +
+      '[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr h, out uint m); [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr h, uint m);\'; ' +
+      '$h = [W.K]::GetStdHandle(-10); $m = 0; if ([W.K]::GetConsoleMode($h, [ref]$m)) { [void][W.K]::SetConsoleMode($h, ($m -band 0xFFFFFFBF) -bor 0x80) }';
+    try { spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: ['inherit', 'ignore', 'ignore'] }).on('error', () => {}); } catch { /* as is */ }
+  }
   // no interfaces set: every real one dumpcap lists (the first that carries the game is kept, see handle())
   let ifaces = C.iface.map(String);
   if (!ifaces.length) {
@@ -273,16 +281,37 @@ if (opt('--pcap')) {
     } catch (e) { log(`dumpcap -D: ${e.message}`); }
     if (!ifaces.length) ifaces = ['1'];
   }
+  // dumpcap writes the capture straight to the file (its stdout is the file, not a pipe to us), and we read the file as
+  // it grows. Through a pipe, anything that stopped this process (a click in a Windows console's QuickEdit mode pauses
+  // it at its next log line) stopped dumpcap too, and Npcap dropped the game: 2026-12-19, 32 minutes, 676847 packets.
+  // Now a pause only delays the live stream; the capture and the replay made from it stay whole.
   const id = `${stamp(Date.now() / 1000)}-capture`;
-  if (C.keepPcap) pcapOut = fs.createWriteStream(path.join(C.out, `${id}.pcapng`));
+  const capFile = C.keepPcap ? path.join(C.out, `${id}.pcapng`) : path.join(os.tmpdir(), `w2live-${process.pid}-${id}.pcapng`);
+  const capFd = fs.openSync(capFile, 'w+');   // ('-w -': dumpcap flushes every packet, as for a pipe)
   const args = [...ifaces.flatMap(i => ['-i', String(i)]), '-p', '-f', `udp port ${GAME_PORT} or udp port ${CAM_PORT}`, '-w', '-', '-q'];   // -p: every peer sends to this PC, no promiscuous mode needed
-  log(`capturing: ${C.dumpcap} ${args.join(' ')}${pcapOut ? ` (also ${id}.pcapng)` : ''}`);
-  const dc = spawn(C.dumpcap, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  log(`capturing: ${C.dumpcap} ${args.join(' ')} > ${capFile}`);
+  const dc = spawn(C.dumpcap, args, { stdio: ['ignore', capFd, 'pipe'] });
   try { os.setPriority(dc.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* as is */ }
-  dc.stdout.on('data', feed);
+  let capAt = 0; const capBuf = Buffer.alloc(1 << 20);
+  const readCap = () => {   // what dumpcap added since the last call
+    for (;;) {
+      let n = 0; try { n = fs.readSync(capFd, capBuf, 0, capBuf.length, capAt); } catch (e) { log(`capture file: ${e.message}`); return; }
+      if (!n) return;
+      capAt += n; feed(Buffer.from(capBuf.subarray(0, n)));
+    }
+  };
+  const capTimer = setInterval(readCap, 100);
   setInterval(() => { chain = chain.then(() => game.over && Date.now() - game.overAt > 25000 ? next('ended') : game.lobby(Date.now() / 1000)).catch(e => log(`error: ${e.stack || e}`)); }, 5000);   // quiet after the game / in the lobby
   dc.stderr.on('data', b => { const s = String(b).trim(); if (s) log(`dumpcap: ${s}`); });
-  dc.on('exit', code => { log(`dumpcap exited (${code})`); stop('capture stopped').then(() => process.exit(code ? 1 : 0)); });
+  dc.on('exit', code => {
+    log(`dumpcap exited (${code})`);
+    clearInterval(capTimer); readCap();
+    stop('capture stopped').then(() => {
+      fs.closeSync(capFd);
+      if (!C.keepPcap) try { fs.unlinkSync(capFile); } catch { /* gone */ }
+      process.exit(code ? 1 : 0);
+    });
+  });
   for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { log('stopping'); dc.kill(); });
   log(C.relay && C.relay.url ? `relay: ${C.relay.url}` : 'no relay set: recording to files only');
 }
