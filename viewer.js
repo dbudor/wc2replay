@@ -639,7 +639,8 @@ async function liveRelays() {
 async function refreshLive() {
   const found = [];
   for (const r of await liveRelays()) {
-    try { found.push(...(await listLive(r)).filter(g => g.state !== 'closed' && (!g.done || Date.now() - (g.updated || 0) < 6 * 3600e3))); }
+    // (a game that stopped arriving without an end, e.g. the relay out of its free quota, drops off after 6 h too)
+    try { found.push(...(await listLive(r)).filter(g => g.state !== 'closed' && Date.now() - (g.updated || 0) < 6 * 3600e3)); }
     catch { /* not a relay / unreachable */ }
   }
   liveGames = found;

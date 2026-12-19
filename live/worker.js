@@ -97,6 +97,7 @@ export class LiveGame {
     this.sql.exec('CREATE TABLE IF NOT EXISTS piece (start INTEGER PRIMARY KEY, t INTEGER, data BLOB)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS final (n INTEGER PRIMARY KEY, data BLOB)');
     this.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS piece_t ON piece (t, start)');   // (avail with a delay: no table scans)
   }
   get(k) { const r = this.sql.exec('SELECT v FROM kv WHERE k = ?', k).toArray()[0]; return r ? JSON.parse(r.v) : null; }
   set(k, v) { this.sql.exec('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)', k, JSON.stringify(v)); }
@@ -106,13 +107,18 @@ export class LiveGame {
   avail(now = Date.now()) {
     const d = this.delayMs();
     if (!d) return { n: this.size, next: null };
-    const out = this.sql.exec('SELECT start, length(data) AS n FROM piece WHERE t <= ? ORDER BY start DESC LIMIT 1', now - d).toArray()[0];
-    const nx = this.sql.exec('SELECT t FROM piece WHERE t > ? ORDER BY start LIMIT 1', now - d).toArray()[0];
+    // (pieces come in time order: by t as by start; both through the index, a row each)
+    const out = this.sql.exec('SELECT start, length(data) AS n FROM piece WHERE t <= ? ORDER BY t DESC, start DESC LIMIT 1', now - d).toArray()[0];
+    const nx = this.sql.exec('SELECT t FROM piece WHERE t > ? ORDER BY t, start LIMIT 1', now - d).toArray()[0];
     return { n: out ? out.start + out.n : 0, next: nx ? nx.t + d - now : null };
   }
   bytes(a, b) {
     if (b <= a) return new Uint8Array(0);
-    const rows = this.sql.exec('SELECT start, data FROM piece WHERE start < ? AND start + length(data) > ? ORDER BY start', b, a).toArray();
+    // only the pieces in [a, b): the one holding a, then by start (a range of the primary key). Reading from the
+    // table's start each time made every upload read the whole game: the free plan's 5 million rows a day ran out
+    // about 80 minutes into a game with a viewer, and the relay stopped taking it.
+    const lo = this.sql.exec('SELECT start FROM piece WHERE start <= ? ORDER BY start DESC LIMIT 1', a).toArray()[0];
+    const rows = this.sql.exec('SELECT start, data FROM piece WHERE start >= ? AND start < ? ORDER BY start', lo ? lo.start : 0, b).toArray();
     const out = new Uint8Array(b - a);
     for (const r of rows) { const d = new Uint8Array(r.data), s = Math.max(a, r.start), e = Math.min(b, r.start + d.length); out.set(d.subarray(s - r.start, e - r.start), s - a); }
     return out;
@@ -220,7 +226,11 @@ export class LiveGame {
 
 // The list of games: put (meta, size, done) / remove from the game objects, list for GET /api/live.
 export class LiveIndex {
-  constructor(ctx) { this.sql = ctx.storage.sql; this.sql.exec('CREATE TABLE IF NOT EXISTS game (id TEXT PRIMARY KEY, started INTEGER, j TEXT)'); }
+  constructor(ctx) {
+    this.sql = ctx.storage.sql;
+    this.sql.exec('CREATE TABLE IF NOT EXISTS game (id TEXT PRIMARY KEY, started INTEGER, j TEXT)');
+    this.sql.exec('CREATE INDEX IF NOT EXISTS game_started ON game (started)');   // the list: its 50 rows, not the table
+  }
   async fetch(req) {
     const op = new URL(req.url).pathname.slice(1);
     if (op === 'list') return new Response(JSON.stringify(this.sql.exec('SELECT j FROM game ORDER BY started DESC LIMIT 50').toArray().map(r => JSON.parse(r.j))));
