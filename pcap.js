@@ -142,16 +142,22 @@ export function packetsInfo(P, port = 34754, known = null) {
   const notGame = why => new CaptureError(`not a Warcraft II IPX game capture: ${why}`);
   let n1 = 0; for (const p of P) n1 += p.mode;
   const extended = n1 > P.length - n1 ? 1 : 0;
-  const peerOf = new Map(), nodeOf = new Map();
-  for (const p of P) {
-    const w = p.pkt;
-    if (w[1] < 8 && w[1] === w[2] && !peerOf.has(p.src)) peerOf.set(p.src, w[1]);
-    if (!nodeOf.has(p.src)) nodeOf.set(p.src, p.node);
-  }
-  const peers = [...new Set(peerOf.values())].sort((a, b) => a - b);
-  const ipOf = new Map(); for (const [k, v] of peerOf) ipOf.set(v, k);
   const si = P.findIndex(p => p.pkt[6] === 0x15 && p.pkt[1] === p.pkt[2] && p.pkt[2] < 8);
   if (si < 0) throw notGame('no game start packet (the capture must include the end of the lobby and the game)');
+  // Peer numbers as the lobby has them at the start: someone who left and joined again has a new number, and their
+  // old one may have gone to someone else (2026-12-11: .127 was peer 2, left, came back as 3; .168 then had 2).
+  // So the last number each address used before the start packet, and of two addresses with one number the later.
+  const peerOf = new Map(), nodeOf = new Map(), claim = new Map();   // claim: peer -> [src, packet index]
+  for (let i = 0; i < P.length; i++) {
+    const p = P[i], w = p.pkt;
+    if (!nodeOf.has(p.src)) nodeOf.set(p.src, p.node);
+    if (!(w[1] < 8 && w[1] === w[2])) continue;
+    if (i <= si || !peerOf.has(p.src)) peerOf.set(p.src, w[1]);   // (after the start: only an address not seen before)
+    if (i <= si || !claim.has(w[1])) claim.set(w[1], [p.src, i]);
+  }
+  for (const [src, pe] of peerOf) if (claim.get(pe)[0] !== src) peerOf.delete(src);
+  const peers = [...new Set(peerOf.values())].sort((a, b) => a - b);
+  const ipOf = new Map(); for (const [k, v] of peerOf) ipOf.set(v, k);
   const start = P[si].pkt, settings = new Uint8Array(0x30);
   settings.set(start.subarray(0x10, 0x40)); settings[3] = start[3];
   const dv = new DataView(settings.buffer);

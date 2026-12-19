@@ -5,8 +5,9 @@
 //     STREAM  the recorder's <file>.live.w2r.gz (or the .live.w2r): the whole stream
 //     FINAL   its finished replay <file>.w2r.gz (optional)
 //   The relay's copy is downloaded first: if it is the start of STREAM, the rest is appended; else nothing is changed,
-//   unless --replace: then the game is deleted and uploaded again whole under the same id, with the relay's own title,
-//   players and times (so its links keep working). Then the finished replay, and the game is marked ended.
+//   unless --replace: then the game is deleted and uploaded again whole under the same id, with the relay's own title
+//   and times (so its links keep working). Then the finished replay, and the game is marked ended. The players and the
+//   map always come from STREAM. An id the relay does not have gets the newest game's title and its start from the id.
 //   Relay: $W2LIVE_RELAY, else the Cloudflare one. Token: $W2LIVE_TOKEN, else it asks (not shown as you type).
 import fs from 'fs';
 import zlib from 'zlib';
@@ -52,8 +53,23 @@ console.log(`${id}: the relay has ${meta0 ? `${have.length} bytes${meta0.done ? 
 if (!prefix && !flags.has('--replace')) { console.log('nothing changed (--replace uploads it again whole under the same id)'); process.exit(1); }
 token = await askToken();
 
+// the players and the map as the game had them (a lobby's last list can be stale), from the stream's MTCH and PUD
+function fromStream(b) {
+  const r = {}; let o = 8;
+  while (o + 8 <= b.length) {
+    const tag = b.toString('latin1', o, o + 4), len = b.readUInt32LE(o + 4), d = b.subarray(o + 8, o + 8 + len); o += 8 + len;
+    if (tag === 'MTCH') {   // u32 version, 8 header bytes, slot order[8], settings[0x30], chat slots[8][0x38] (+0 state, +0x18 name)
+      r.players = [];
+      for (let i = 0; i < 8; i++) { const c = d.subarray(68 + 0x38 * i, 68 + 0x38 * (i + 1)); if (c[0] === 1) r.players.push(c.subarray(0x18, 0x24).toString('latin1').replace(/\0.*$/s, '')); }
+    } else if (tag === 'PUD ') { r.map = d.subarray(8).toString('latin1').replace(/\0.*$/s, '').replace(/^builtin:\S+ /, '').replace(/^.*[\\/]/, ''); break; }
+  }
+  return r;
+}
 let from = have.length;
-const meta = { ...(meta0 || {}), state: 'game' };
+const like = meta0 || list.filter(g => g.state === 'game').sort((a, b) => (b.started || 0) - (a.started || 0))[0] || {};   // a new id: the newest game's title etc.
+const when = /^(\d{4})-(\d\d)-(\d\d)-(\d\d)(\d\d)/.exec(id);
+const meta = { title: like.title, delay: like.delay, rules: like.rules, host: like.host, ...(meta0 || {}), ...fromStream(stream), state: 'game' };
+if (!meta0 && when) meta.started = new Date(+when[1], when[2] - 1, +when[3], +when[4], +when[5]).getTime();
 for (const k of ['id', 'size', 'done', 'updated', 'relay', 'lobby']) delete meta[k];
 if (!prefix) {   // again whole, same id and meta
   if (meta0) await post('', null, 'text/plain', 'DELETE');
