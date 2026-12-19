@@ -46,6 +46,9 @@ Blizzard's, give the login only to people who own the game.
 
 The viewer
 ----------
+A game the relay has only part of (it stopped taking it): "node upload.mjs ID recordings\<file>.live.w2r.gz
+recordings\<file>.w2r.gz" puts the rest there from the recorder's files (it checks the relay's part is their start;
+--replace uploads it again whole under the same id). It asks for the token.
 To delete games from the relay for good (tests, mistakes): "sh delete.sh ID..." in this folder (it asks for the
 relay's token; the ids are in RELAY/api/live). The recorder's own files are not touched.
 Lobbies show too, as soon as someone hosts one ("○ ... lobby"): opening one shows the chat room as it fills
