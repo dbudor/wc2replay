@@ -639,9 +639,9 @@ async function liveRelays() {
 async function refreshLive() {
   const found = [];
   for (const r of await liveRelays()) {
-    // finished games stay listed until the relay deletes them; one that stopped arriving without an end (e.g. the
-    // relay out of its free quota) drops off after 6 h
-    try { found.push(...(await listLive(r)).filter(g => g.state !== 'closed' && (g.done || Date.now() - (g.updated || 0) < 6 * 3600e3))); }
+    // every game stays listed until the relay deletes it, also one that stopped arriving without an end; only a
+    // lobby that never became a game drops off after 6 h
+    try { found.push(...(await listLive(r)).filter(g => g.state !== 'closed' && (g.done || g.size > 0 || Date.now() - (g.updated || 0) < 6 * 3600e3))); }
     catch { /* not a relay / unreachable */ }
   }
   liveGames = found;
@@ -654,9 +654,11 @@ function addLiveOptions() {
   const g = document.createElement('optgroup'); g.className = 'live'; g.label = 'Live games';
   const hm = t => { if (!t) return ''; const d = new Date(t), hhmm = d.toTimeString().slice(0, 5);
     return d.toDateString() === new Date().toDateString() ? hhmm : `${d.getDate()}.${d.getMonth() + 1}. ${hhmm}`; };
-  liveGames.forEach((x, i) => g.appendChild(new Option(x.state === 'lobby'
+  // no end and nothing for 10 minutes: not live any more
+  const state = x => x.done ? 'ended' : Date.now() - (x.updated || 0) < 600e3 ? 'live' : 'unfinished';
+  liveGames.forEach((x, i) => g.appendChild(new Option(x.state === 'lobby' && !x.size
     ? `○ ${x.title ? x.title + ': ' : ''}lobby · ${x.map || 'no map yet'} · ${(x.players || []).join(', ')}${x.started ? ' · since ' + hm(x.started) : ''}`
-    : `${x.done ? '' : '● '}${x.title ? x.title + ': ' : ''}${x.map || x.id} · ${(x.players || []).join(', ')} · ${x.done ? 'ended' : 'live'}${x.started ? (x.done ? ' · ' : ' since ') + hm(x.started) : ''}`, `live:${i}`)));
+    : `${state(x) === 'live' ? '● ' : ''}${x.title ? x.title + ': ' : ''}${x.map || x.id} · ${(x.players || []).join(', ')} · ${state(x)}${x.started ? (state(x) === 'live' ? ' since ' : ' · ') + hm(x.started) : ''}`, `live:${i}`)));
   sel.insertBefore(g, sel.options[1] || null);
   ui.listBox.hidden = false;
   if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
