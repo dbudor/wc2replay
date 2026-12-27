@@ -104,7 +104,7 @@ const ui = { status: $('status'), controls: $('controls'), play: $('play'), step
   drop: $('drop'), wrap: $('viewWrap'), busy: $('busy'),
   peerBox: $('peerBox'), peer: $('peer'), save: $('save'), share: $('share'), shareBox: $('shareBox'), pauseAfter: $('pauseAfter'), rules: $('rules'),
   pview: $('pview'), follow: $('follow'), fogBtn: $('fogBtn'), micLink: $('micLink'), viewOpts: $('viewOpts'), viewRow: $('viewRow'), pvSlot: $('pvSlot'),
-  camShow: $('camShow'), camBox: $('camBox'), inputShow: $('inputShow'), inputBox: $('inputBox'), micsBox: $('micsBox'), mics: $('mics'), micVol: $('micVol'), talkers: $('talkers'), listBox: $('listBox'), replayList: $('replayList'), inspect: $('inspect'),
+  camShow: $('camShow'), camBox: $('camBox'), inputShow: $('inputShow'), inputBox: $('inputBox'), micsBox: $('micsBox'), mics: $('mics'), micVol: $('micVol'), talkers: $('talkers'), listBox: $('listBox'), replayList: $('replayList'), liveBox: $('liveBox'), liveList: $('liveList'), inspect: $('inspect'),
   score: $('score'), bar: $('bar'), side: $('side'), sideOpen: $('sideOpen'), toast: $('toast'), liveBtn: $('liveBtn') };
 
 const picked = { exe: null, dat: null, patch: null, replay: null, replayName: '', puds: new Map(), plugin: null,   // plugin: pluginInfo()
@@ -393,7 +393,6 @@ async function refreshReplayList() {
   for (const e of replayIndex) sel.add(new Option(`${e.name}${e.size ? ' · ' + kb(e.size) : ''}`, e.name));
   sel.value = replayIndex.some(e => e.name === keep) ? keep : '';
   ui.listBox.hidden = false;
-  addLiveOptions();
 }
 // A gzipped file (.w2r.gz; magic 1f 8b) inflated, anything else as it is (a host may have inflated it already)
 async function gunzipIf(b) {
@@ -452,10 +451,18 @@ async function loadFromList(name) {
 ui.replayList.onchange = async () => {
   const n = ui.replayList.value; if (!n) return;
   document.body.classList.remove('menuOpen');
-  if (n.startsWith('live:')) { const g = liveGames[+n.slice(5)]; if (g) openLive(g.relay, g.id); return; }
+  ui.liveList.value = '';
   ui.replayList.disabled = true;
   try { stopLive(); await loadFromList(n); } catch (e) { reportError(e); }
   ui.replayList.disabled = false;
+};
+// the relay's games have a list of their own (a game is known by its id: the list changes under it)
+const liveKey = g => `${g.relay} ${g.id}`;
+ui.liveList.onchange = () => {
+  const g = liveGames.find(x => liveKey(x) === ui.liveList.value); if (!g) return;
+  document.body.classList.remove('menuOpen');
+  ui.replayList.value = '';
+  openLive(g.relay, g.id);
 };
 refreshReplayList();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshReplayList(); });
@@ -648,19 +655,19 @@ async function refreshLive() {
   addLiveOptions();
 }
 function addLiveOptions() {
-  const sel = ui.replayList, keep = sel.value;
-  for (const o of [...sel.querySelectorAll('optgroup.live')]) o.remove();
+  const sel = ui.liveList, keep = sel.value;
+  sel.length = 0;
+  ui.liveBox.hidden = !liveGames.length;
   if (!liveGames.length) return;
-  const g = document.createElement('optgroup'); g.className = 'live'; g.label = 'Live games';
+  const now = liveGames.filter(x => !x.done && Date.now() - (x.updated || 0) < 600e3).length;
+  sel.add(new Option(now ? `${now} live now…` : `${liveGames.length} games…`, ''));
   const hm = t => { if (!t) return ''; const d = new Date(t), hhmm = d.toTimeString().slice(0, 5);
     return d.toDateString() === new Date().toDateString() ? hhmm : `${d.getDate()}.${d.getMonth() + 1}. ${hhmm}`; };
   // no end and nothing for 10 minutes: not live any more
   const state = x => x.done ? 'ended' : Date.now() - (x.updated || 0) < 600e3 ? 'live' : 'unfinished';
-  liveGames.forEach((x, i) => g.appendChild(new Option(x.state === 'lobby' && !x.size
+  liveGames.forEach(x => sel.add(new Option(x.state === 'lobby' && !x.size
     ? `○ ${x.title ? x.title + ': ' : ''}lobby · ${x.map || 'no map yet'} · ${(x.players || []).join(', ')}${x.started ? ' · since ' + hm(x.started) : ''}`
-    : `${state(x) === 'live' ? '● ' : ''}${x.title ? x.title + ': ' : ''}${x.map || x.id} · ${(x.players || []).join(', ')} · ${state(x)}${x.started ? (state(x) === 'live' ? ' since ' : ' · ') + hm(x.started) : ''}`, `live:${i}`)));
-  sel.insertBefore(g, sel.options[1] || null);
-  ui.listBox.hidden = false;
+    : `${state(x) === 'live' ? '● ' : ''}${x.title ? x.title + ': ' : ''}${x.map || x.id} · ${(x.players || []).join(', ')} · ${state(x)}${x.started ? (state(x) === 'live' ? ' since ' : ' · ') + hm(x.started) : ''}`, liveKey(x))));
   if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
 }
 setInterval(() => { if (!document.hidden) refreshLive(); }, 20000);
