@@ -158,6 +158,112 @@ export function buildTracks(packets) {
   return tracks;
 }
 
+// ---------------------------------------------------------------- a live game: the same tracks, grown as data arrives
+// buildTracks / buildMicTracks read everything from the start: a second or more for an hour's game, too much every
+// few seconds on the page's thread. LiveCams keeps what it has read and takes only the new CAMP chunks.
+class Cols {   // rows kept as growable typed columns, sorted by (col 0, col 1)
+  constructor(types) { this.types = types; this.n = 0; this.cap = 1024; this.c = types.map(T => new T(this.cap)); }
+  add(rows) {
+    if (!rows.length) return;
+    const cmp = (a, b) => a[0] - b[0] || a[1] - b[1];
+    rows.sort(cmp);
+    const c = this.c, n = this.n;
+    if (n && cmp(rows[0], [c[0][n - 1], c[1][n - 1]]) < 0) {   // out of order (rare): sort it all again
+      const all = Array.from({ length: n }, (_, i) => this.c.map(a => a[i]));
+      for (const r of rows) all.push(r);
+      this.n = 0; this.add(all); return;
+    }
+    if (n + rows.length > this.cap) {
+      while (n + rows.length > this.cap) this.cap *= 2;
+      this.c = this.types.map((T, j) => { const a = new T(this.cap); a.set(c[j].subarray(0, n)); return a; });
+    }
+    for (const r of rows) { for (let j = 0; j < this.c.length; j++) this.c[j][this.n] = r[j]; this.n++; }
+  }
+  col(j) { return this.c[j].subarray(0, this.n); }
+}
+export class LiveCams {
+  constructor() { this.off = 8; this.cam = new Map(); this.mics = new Map(); this.files = new Set(); }
+  // w2r: the stream so far (whole chunks), longer on every call
+  feed(w2r) {
+    const dv = new DataView(w2r.buffer, w2r.byteOffset, w2r.byteLength), pk = [];
+    for (let o = this.off; o + 8 <= w2r.length; this.off = o) {
+      const len = dv.getUint32(o + 4, true);
+      if (o + 8 + len > w2r.length) break;
+      const tag = String.fromCharCode(w2r[o], w2r[o + 1], w2r[o + 2], w2r[o + 3]), data = w2r.subarray(o + 8, o + 8 + len);
+      const got = tag === 'CAMP' ? camRecords(data) : tag === 'CAMR' ? camPacketsFromW2c(data) : null;
+      if (got) for (const p of got) pk.push(p);
+      o += 8 + len;
+    }
+    this.add(pk);
+  }
+  addFile(b) { if (!this.files.has(b)) { this.files.add(b); this.add(camPacketsFromW2c(b)); } }
+  add(packets) {
+    const fresh = new Map();   // session -> this call's samples and input
+    for (const raw of packets) {
+      const d = parsePacket(raw), k = `${d.player}:${d.session}`;
+      if (d.mic || d.audio) {
+        let m = this.mics.get(k); if (!m) this.mics.set(k, m = { player: d.player, session: d.session, info: null, infoSeq: -1, blocks: [], at: new Map(), unsorted: false });
+        if (d.mic && d.seq >= m.infoSeq) { m.info = d.mic; m.infoSeq = d.seq; }
+        if (d.audio && d.audio.n) {
+          const i = m.at.get(d.audio.sample);
+          if (i !== undefined) m.blocks[i] = d.audio;
+          else {
+            if (m.blocks.length && d.audio.sample < m.blocks[m.blocks.length - 1].sample) m.unsorted = true;
+            m.at.set(d.audio.sample, m.blocks.length); m.blocks.push(d.audio);
+          }
+        }
+      }
+      let s = this.cam.get(k);
+      if (!s) this.cam.set(k, s = { player: d.player, session: d.session, peer: d.peer, start: null, endTick: null, seqs: new Set(),
+        samples: new Cols([Uint32Array, Uint32Array, Uint32Array, Uint32Array, Int16Array, Int16Array]),
+        input: new Cols([Uint32Array, Uint16Array, Uint8Array, Uint8Array, Int32Array, Int32Array]), acts: new Uint32Array(1025), counted: 0 });
+      if (s.seqs.has(d.seq)) continue;
+      s.seqs.add(d.seq);
+      if (d.start) s.start = d.start;
+      if (d.endTick != null) s.endTick = d.endTick;
+      if (d.samples || d.input) {
+        let f = fresh.get(s); if (!f) fresh.set(s, f = { samples: [], input: [] });
+        if (d.samples) f.samples.push(...d.samples);
+        if (d.input) f.input.push(...d.input);
+      }
+    }
+    for (const [s, f] of fresh) {
+      s.samples.add(f.samples);
+      if (!f.input.length) continue;
+      const I = s.input, last = I.n ? I.col(0)[I.n - 1] : 0, lastMs = I.n ? I.col(1)[I.n - 1] : 0;
+      if (f.input.some(r => r[0] < last || r[0] === last && r[1] < lastMs)) s.counted = 0;   // re-sorted: count again
+      I.add(f.input);
+      if (I.n + 1 > s.acts.length) { const a = new Uint32Array(2 * I.n + 1); a.set(s.acts); s.acts = a; }
+      const type = I.col(2);
+      for (let i = s.counted; i < I.n; i++) s.acts[i + 1] = s.acts[i] + (isAction(type[i]) ? 1 : 0);
+      s.counted = I.n;
+    }
+  }
+  tracks() {   // as buildTracks
+    const out = new Map();
+    for (const s of this.cam.values()) {
+      const cur = out.get(s.player), S = s.samples, I = s.input;
+      if (cur && S.n <= cur.n) continue;
+      out.set(s.player, { player: s.player, peer: s.peer, session: s.session, start: s.start, endTick: s.endTick, n: S.n,
+        tick: S.col(0), ms: S.col(1), vx: S.col(2), vy: S.col(3), mx: S.col(4), my: S.col(5),
+        input: I.n ? { n: I.n, tick: I.col(0), ms: I.col(1), type: I.col(2), mods: I.col(3), a: I.col(4), b: I.col(5), acts: s.acts.subarray(0, I.n + 1) } : null });
+    }
+    return out;
+  }
+  micTracks(camTracks = new Map()) {   // as buildMicTracks
+    const out = new Map();
+    for (const m of this.mics.values()) {
+      if (m.unsorted) { m.blocks.sort((a, b) => a.sample - b.sample); m.at = new Map(m.blocks.map((b, i) => [b.sample, i])); m.unsorted = false; }
+      const cam = camTracks.get(m.player);
+      if (cam && cam.session !== m.session) continue;
+      const cur = out.get(m.player);
+      if (!cur || m.blocks.length > cur.blocks.length) out.set(m.player, { player: m.player, session: m.session, info: m.info, blocks: m.blocks });
+    }
+    for (const [p, t] of out) if (!t.blocks.length && !t.info) out.delete(p);
+    return out;
+  }
+}
+
 // ---------------------------------------------------------------- input (keys, mouse buttons, drag box)
 export const IN = { KEY_DOWN: 0, KEY_UP: 2, L_DOWN: 4, L_UP: 5, L_DOUBLE: 6, R_DOWN: 7, R_UP: 8, R_DOUBLE: 9, DRAG_START: 32, DRAG_END: 33 };
 const isAction = type => type === 0 || type === 4 || type === 6 || type === 7 || type === 9;   // what APM counts

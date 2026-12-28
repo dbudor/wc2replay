@@ -77,7 +77,7 @@ import { MapRenderer, FogTracker } from './render.js';
 import { readUnits, readPlayers, tickMs, A } from './gamestate.js';
 import { GameAudio, ALT_SOUND, HK } from './audio.js';
 import { loadScreenArt, parseMatch, lobbyInfo, liveLobbyModel, renderLobby, lobbyStartButton, outroData, renderOutro, outroStatsButton, outcome, playerStats, GameTracker, OUTCOME_TEXT, Surface } from './screens.js';
-import { camPacketsFromCapture, camPacketsFromW2c, camPacketsFromW2r, withCamChunk, buildTracks, camAt, inputAt, trackGeometry, mouseTarget, loadCursor, isW2c, buildMicTracks, MIC_STATES } from './camrec.js';
+import { LiveCams, camPacketsFromCapture, camPacketsFromW2c, camPacketsFromW2r, withCamChunk, buildTracks, camAt, inputAt, trackGeometry, mouseTarget, loadCursor, isW2c, buildMicTracks, MIC_STATES } from './camrec.js';
 import { MicPlayer } from './micplay.js';
 import { opusInit, opusReady } from './opus.js';
 opusInit();   // CamRec's Opus audio decoder (opus.wasm), ready long before a replay is picked
@@ -159,15 +159,21 @@ function ruleCandidates() {
 const camPackets = () => [...(picked.capture ? picked.camCapture : picked.replay ? camPacketsFromW2r(picked.replay) : []),
   ...picked.camFiles.flatMap(b => camPacketsFromW2c(b))];
 function refreshCams() {
-  const pk = camPackets(), M = st.session ? st.session.mem().r16(A.MapSize) : 0;
-  st.cam.tracks = buildTracks(pk); st.cam.ignored = [];
+  const M = st.session ? st.session.mem().r16(A.MapSize) : 0;
+  let live = null, pk = null;
+  if (picked.live && !picked.capture && picked.replay) {   // a live game: only what has arrived since last time
+    live = picked.live.cams || (picked.live.cams = new LiveCams());
+    live.feed(picked.replay);
+    for (const b of picked.camFiles) live.addFile(b);
+  } else pk = camPackets();
+  st.cam.tracks = live ? live.tracks() : buildTracks(pk); st.cam.ignored = [];
   for (const [p, tr] of st.cam.tracks) if (M && tr.start && tr.start.mapSize !== M) { st.cam.tracks.delete(p); st.cam.ignored.push(p); }   // another game's file
   if (picked.converted) picked.converted.w2r = withCamChunk(picked.converted.w2r, pk);   // Save .w2r keeps them
   ui.camBox.hidden = !st.cam.tracks.size;
   ui.inputBox.hidden = ![...st.cam.tracks.values()].some(t => t.input);
-  st.mic = buildMicTracks(pk, st.cam.tracks);
+  st.mic = live ? live.micTracks(st.cam.tracks) : buildMicTracks(pk, st.cam.tracks);
   if (!opusReady() && [...st.mic.values()].some(t => t.blocks.some(b => b.opus))) opusInit().then(ok => ok && refreshCams());   // decoder still loading: again when it is in
-  mic.setTracks(st.mic, st.tickMs || 1000 / 30);
+  if (live) mic.update(st.mic, st.tickMs || 1000 / 30); else mic.setTracks(st.mic, st.tickMs || 1000 / 30);
   ui.micsBox.hidden = !mic.players.length;
   $('waveBox').hidden = $('vuBox').hidden = ![...st.mic.values()].some(t => t.blocks && t.blocks.length);
 }
@@ -719,17 +725,34 @@ async function openLive(relay, id) {
   stopLive();
   if (!picked.exe || !picked.dat) { picked.pendingLive = { relay, id }; setStatus('This is a live game: pick the game files first (Warcraft II BNE.exe, War2Dat.mpq).'); return; }
   picked.pendingLive = null;
+  setPlaying(false);
   const src = new LiveSource(relay, id);
+  src.opening = true;
   picked.live = src; src.onData = () => liveData(src); src.start();
   setStatus(`Live game ${id}: waiting for ${relay}…`);
   showLiveLobby(relay, id, src);   // (a game still in its lobby: shown until it starts)
   try {
     await src.ready();
     stopLiveLobby();
+    // what the relay has of the game: is it still being played, and how much is there to download
+    const g = await listLive(relay).then(l => l.find(x => x.id === id)).catch(() => null);
+    const over = !!g && (g.done || Date.now() - (g.updated || 0) > 600e3);   // ended, or nothing for 10 minutes
+    // a game being played starts at its newest turn: all that there is so far has to be here first (a long game is
+    // tens of MB). One that is over starts from the beginning, like a replay, while the rest comes in.
+    for (let last = 0, t = Date.now(); !over && g && picked.live === src && !src.done && src.len < g.size && Date.now() - t < 15000;) {
+      if (src.len > last) { last = src.len; t = Date.now(); }
+      setStatus(`Live game: loading ${(src.len / 1e6).toFixed(0)} of ${(g.size / 1e6).toFixed(0)} MB…`);
+      await new Promise(ok => setTimeout(ok, 250));
+    }
     if (picked.live !== src) return;
+    src.opening = false;
     Object.assign(picked, { replay: src.bytes, replayName: `live: ${id}`, listName: null, capture: null, converted: null, camCapture: [], balloons: null });
     await start({ intro: false });
-    if (picked.live === src && !src.done && st.totalTurns > 1) { await seekTo(clampTurn(st.totalTurns - 1)); setPlaying(true); }
+    if (picked.live !== src) return;
+    if (over || src.done) return;   // (the lobby is up, as for a replay: Play / Start replay)
+    // (more has arrived while it was replayed up to there: again, until within a few seconds of the newest turn)
+    for (let k = 0; k < 4 && picked.live === src && st.totalTurns - 1 - st.session.turn > (k ? 100 : 0); k++) await seekTo(clampTurn(st.totalTurns - 1));
+    if (picked.live === src) setPlaying(true);
   } catch (e) { if (picked.live === src) { stopLive(); reportError(e); } }
 }
 // new bytes of the live game: the turns, times, who quit and the cameras grow; playback goes on if it waited
@@ -737,7 +760,7 @@ let liveCamT = 0;
 function liveData(src) {
   if (src !== picked.live) return;
   if (src.error && !src.running) setStatus(`Live game: ${src.error}`, true);
-  if (!src.headReady || !st.session || st.loading) return;
+  if (src.opening || !src.headReady || !st.session || st.loading) return;   // (opening: the session is still the last game's)
   picked.replay = src.bytes;
   st.totalTurns = liveTurns();
   ui.seek.max = Math.max(1, st.totalTurns - 1);

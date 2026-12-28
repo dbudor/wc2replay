@@ -32,6 +32,7 @@ export class MicPlayer {
   constructor(audio) {
     this.audio = audio;
     this.tracks = new Map(); this.chunks = new Map();   // player -> track, player -> chunks
+    this.measured = new Map();                          // player -> blocks when their level was last measured (live)
     this.live = new Map();                              // chunk -> { src, ctxAt (AudioContext time of the chunk's sample 0), player }
     this.picked = new Set();                            // players switched on by hand
     this.focus = -1;                                    // >= 0: only this player is heard (mic follows the view)
@@ -41,8 +42,33 @@ export class MicPlayer {
     this.onSpeech = null;                               // (player, chunk) when a chunk starts during playback
   }
   get enabled() { return this.audio.settings.mics !== false; }
+  // a live game's tracks have grown: unchanged chunks stay (with their audio, and playing); only new and grown ones
+  // are new. A player's level is measured again when they have twice as much speech as at the last measurement.
+  update(tracks, tickMs) {
+    if (tickMs !== this.tickMs) this.chunks = new Map();
+    this.tracks = tracks; this.tickMs = tickMs;
+    const chunks = new Map(), kept = new Set();
+    for (const [p, tr] of tracks) {
+      const old = new Map((this.chunks.get(p) || []).map(c => [`${c.sample0}:${c.n}:${c.t0}`, c])), now = new Map();
+      chunks.set(p, micChunks(tr, tickMs).map(c => {
+        const o = old.get(`${c.sample0}:${c.n}:${c.t0}`), use = o || c;
+        if (o) kept.add(o);
+        use.cont = c.cont && now.get(c.cont);
+        now.set(c, use);
+        return use;
+      }));
+      const m = this.measured.get(p);
+      if (!m || tr.blocks.length >= 2 * m) {
+        const level = speechLevel(tr);
+        this.playerGain.set(p, speechGain(level));
+        if (level > 0) this.measured.set(p, tr.blocks.length);
+      }
+    }
+    for (const [c, l] of this.live) if (!kept.has(c)) { try { l.src.stop(); } catch { /* ended */ } this.live.delete(c); }
+    this.chunks = chunks;
+  }
   setTracks(tracks, tickMs) {
-    this.stopAll();
+    this.stopAll(); this.measured = new Map();
     this.tracks = tracks; this.tickMs = tickMs; this.chunks = new Map();
     for (const [p, tr] of tracks) {
       this.chunks.set(p, micChunks(tr, tickMs));
