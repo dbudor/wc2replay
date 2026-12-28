@@ -749,6 +749,7 @@ async function openLive(relay, id) {
     Object.assign(picked, { replay: src.bytes, replayName: `live: ${id}`, listName: null, capture: null, converted: null, camCapture: [], balloons: null });
     await start({ intro: false });
     if (picked.live !== src) return;
+    liveData(src);   // (what came in while it was starting)
     if (over || src.done) return;   // (the lobby is up, as for a replay: Play / Start replay)
     // (more has arrived while it was replayed up to there: again, until within a few seconds of the newest turn)
     for (let k = 0; k < 4 && picked.live === src && st.totalTurns - 1 - st.session.turn > (k ? 100 : 0); k++) await seekTo(clampTurn(st.totalTurns - 1));
@@ -756,7 +757,14 @@ async function openLive(relay, id) {
   } catch (e) { if (picked.live === src) { stopLive(); reportError(e); } }
 }
 // new bytes of the live game: the turns, times, who quit and the cameras grow; playback goes on if it waited
-let liveCamT = 0;
+// (cameras and voices are rebuilt at most every 5 s; what arrives in between is taken in when that time is up, even if
+// nothing more comes: a game without an end marker would keep the boxes of the last rebuild)
+let liveCamT = 0, liveCamTimer = 0;
+function liveCams(src) {
+  const wait = src.done ? 0 : 5000 - (performance.now() - liveCamT);
+  if (wait > 0) { if (!liveCamTimer) liveCamTimer = setTimeout(() => { liveCamTimer = 0; if (src === picked.live) liveData(src); }, wait + 20); return; }
+  clearTimeout(liveCamTimer); liveCamTimer = 0; liveCamT = performance.now(); refreshCams();
+}
 function liveData(src) {
   if (src !== picked.live) return;
   if (src.error && !src.running) setStatus(`Live game: ${src.error}`, true);
@@ -766,7 +774,7 @@ function liveData(src) {
   ui.seek.max = Math.max(1, st.totalTurns - 1);
   st.turnTicks = w2rTurnTicks(picked.replay);
   if (st.tracker) st.tracker.scan(picked.replay);
-  if (performance.now() - liveCamT > 5000 || src.done) { liveCamT = performance.now(); refreshCams(); }
+  liveCams(src);
   liveButton();
 }
 // the LIVE button: red at the newest turn, else how far behind it the view is (click: go there)

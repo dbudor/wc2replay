@@ -130,6 +130,11 @@ export function parsePacket(p) {
   return d;
 }
 
+// The packet number is a u16: it starts over after 65536 packets (some 50 minutes of a game with voices). A packet
+// is one seen before (a capture can hold a broadcast twice) only if its game tick is the same too.
+const packetKey = d => d.seq + 65536 * (d.samples && d.samples.length ? d.samples[0][0] : d.input && d.input.length ? d.input[0][0] : d.endTick ?? 0);
+const newerSeq = (a, b) => b < 0 || ((a - b) & 0xffff) < 0x8000;   // (a is not older than b, across the start over)
+
 // One track per player: the session with the most samples (a capture or folder may hold several games).
 // track = { player, session, start, endTick, tick: Uint32Array, ms, vx, vy, mx, my (sorted by time), n }
 export function buildTracks(packets) {
@@ -137,8 +142,9 @@ export function buildTracks(packets) {
   for (const raw of packets) {
     const d = parsePacket(raw), k = `${d.player}:${d.session}`;
     let s = by.get(k); if (!s) by.set(k, s = { player: d.player, session: d.session, peer: d.peer, start: null, endTick: null, seqs: new Set(), samples: [], input: [] });
-    if (s.seqs.has(d.seq)) continue;
-    s.seqs.add(d.seq);
+    const key = packetKey(d);
+    if (s.seqs.has(key)) continue;
+    s.seqs.add(key);
     if (d.start) s.start = d.start;
     if (d.samples) s.samples.push(...d.samples);
     if (d.input) s.input.push(...d.input);
@@ -203,7 +209,7 @@ export class LiveCams {
       const d = parsePacket(raw), k = `${d.player}:${d.session}`;
       if (d.mic || d.audio) {
         let m = this.mics.get(k); if (!m) this.mics.set(k, m = { player: d.player, session: d.session, info: null, infoSeq: -1, blocks: [], at: new Map(), unsorted: false });
-        if (d.mic && d.seq >= m.infoSeq) { m.info = d.mic; m.infoSeq = d.seq; }
+        if (d.mic && newerSeq(d.seq, m.infoSeq)) { m.info = d.mic; m.infoSeq = d.seq; }
         if (d.audio && d.audio.n) {
           const i = m.at.get(d.audio.sample);
           if (i !== undefined) m.blocks[i] = d.audio;
@@ -217,8 +223,9 @@ export class LiveCams {
       if (!s) this.cam.set(k, s = { player: d.player, session: d.session, peer: d.peer, start: null, endTick: null, seqs: new Set(),
         samples: new Cols([Uint32Array, Uint32Array, Uint32Array, Uint32Array, Int16Array, Int16Array]),
         input: new Cols([Uint32Array, Uint16Array, Uint8Array, Uint8Array, Int32Array, Int32Array]), acts: new Uint32Array(1025), counted: 0 });
-      if (s.seqs.has(d.seq)) continue;
-      s.seqs.add(d.seq);
+      const key = packetKey(d);
+      if (s.seqs.has(key)) continue;
+      s.seqs.add(key);
       if (d.start) s.start = d.start;
       if (d.endTick != null) s.endTick = d.endTick;
       if (d.samples || d.input) {
@@ -405,7 +412,7 @@ export function buildMicTracks(packets, camTracks = new Map()) {
     if (raw[5] !== 4 && raw[5] !== 5 && raw[5] !== 7) continue;
     const d = parsePacket(raw), k = `${d.player}:${d.session}`;
     let s = by.get(k); if (!s) by.set(k, s = { player: d.player, session: d.session, info: null, infoSeq: -1, blocks: new Map() });
-    if (d.mic && d.seq >= s.infoSeq) { s.info = d.mic; s.infoSeq = d.seq; }
+    if (d.mic && newerSeq(d.seq, s.infoSeq)) { s.info = d.mic; s.infoSeq = d.seq; }
     if (d.audio && d.audio.n) s.blocks.set(d.audio.sample, d.audio);
   }
   const tracks = new Map();
